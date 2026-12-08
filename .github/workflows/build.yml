@@ -1,0 +1,117 @@
+name: build
+
+on:
+  push:
+    branches: [ main, develop ]
+    # v* = prod release (on main); dev/v* = dev prerelease (on develop)
+    tags: [ 'v*', 'dev/v*' ]
+  pull_request:
+    branches: [ main, develop ]
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.14.1
+  CARGO_ZIGBUILD_VERSION: 0.24.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install toolchain (rust-toolchain.toml), cargo-zigbuild
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+
+      - name: Test
+        run: |
+          cargo test --locked
+          python3 -m json.tool pkg/manifest.json >/dev/null
+          for f in pkg/payload/*.json; do python3 -m json.tool "$f" >/dev/null; done
+          cmp pkg/payload/sm.json pkg/payload/sm_WCP.json
+
+      - name: Cross-build daemon (static musl) and bridge (glibc 2.11 process)
+        run: |
+          cargo zigbuild --locked --release -p carplay-hud --target arm-unknown-linux-musleabi
+          cargo zigbuild --locked --release -p carplayhud-shim --target arm-unknown-linux-gnueabi.2.17
+          cp target/arm-unknown-linux-musleabi/release/carplay-hud carplay-hud
+          cp target/arm-unknown-linux-gnueabi/release/libcarplayhud.so libcarplayhud.so
+
+      - name: Check target ABI
+        run: sh tools/check-abi.sh carplay-hud libcarplayhud.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carplay-hud-arm
+          path: |
+            carplay-hud
+            libcarplayhud.so
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/dev/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RVP_STORE_REV: a3ef98a19136b78b163e2644cb628ceb8aa205cc   # store develop: rvp-pack that allows the jciCARPLAY preload
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # branch heads for the tag-on-branch check
+
+      - name: Tag sits on its branch
+        run: |
+          case "$GITHUB_REF_NAME" in
+            dev/v*) branch=develop; ver=${GITHUB_REF_NAME#dev/v} ;;
+            *)      branch=main;    ver=${GITHUB_REF_NAME#v} ;;
+          esac
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$branch"; then
+            echo "::error::tag $GITHUB_REF_NAME is not on $branch"
+            exit 1
+          fi
+          echo "VER=$ver" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: carplay-hud-arm
+
+      - name: Checkout store (rvp-pack source)
+        uses: actions/checkout@v4
+        with:
+          repository: eXXon48/cmu-re-store
+          ref: ${{ env.RVP_STORE_REV }}
+          token: ${{ secrets.STORE_READ_TOKEN }}
+          path: store
+          persist-credentials: false
+
+      - name: Build rvp-pack
+        working-directory: store
+        run: |
+          rustup toolchain install
+          cargo build --release --offline --bin rvp-pack
+
+      - name: Pack Revised Store package
+        run: |
+          sh tools/mkpkg.sh "$VER" store/target/release/rvp-pack "cmu-re-carplay-hud-$VER.rvp" carplay-hud libcarplayhud.so
+          sha256sum "cmu-re-carplay-hud-$VER.rvp" | tee "cmu-re-carplay-hud-$VER.rvp.sha256"
+
+      - name: Attach package to release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ startsWith(github.ref, 'refs/tags/dev/v') }}
+          files: |
+            cmu-re-carplay-hud-${{ env.VER }}.rvp
+            cmu-re-carplay-hud-${{ env.VER }}.rvp.sha256

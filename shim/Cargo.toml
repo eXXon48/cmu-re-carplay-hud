@@ -1,0 +1,10 @@
+[package]
+name = "carplayhud-shim"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "carplayhud"
+crate-type = ["cdylib"]
+test = false

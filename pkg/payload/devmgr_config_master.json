@@ -1,0 +1,1 @@
+{"ops": [{"insert": {"xpath": "/params", "position": "into", "node": "<config><name>NaviSupported</name><value>TRUE</value></config>", "reason": "the device manager declares a route guidance display to the iPhone, which then sends turn-by-turn data; this later entry overrides the stock FALSE"}}]}

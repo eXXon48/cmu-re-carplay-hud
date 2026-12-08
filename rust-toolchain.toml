@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+# daemon: static musl; shim: loaded into a stock glibc 2.11 process
+targets = ["arm-unknown-linux-musleabi", "arm-unknown-linux-gnueabi"]
