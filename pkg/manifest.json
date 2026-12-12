@@ -1,0 +1,58 @@
+{
+  "formatVersion": 1,
+  "name": "cmu-re-carplay-hud",
+  "version": "0.0.0",
+  "author": "CMU-Revised",
+  "targetCMU": "74.00.324A",
+  "category": "System mods",
+  "description": "CarPlay turn-by-turn guidance (Apple Maps, Google Maps) on the head-up display. After installing, forget the head unit on the iPhone and pair it again.",
+  "minDaemon": "0.1.0",
+  "depends": "",
+  "conflicts": "",
+  "restart": true,
+  "files": [
+    {
+      "live": "bin/carplay-hud",
+      "payload": "payload/bin/carplay-hud",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "new",
+      "apply": "whole-file"
+    },
+    {
+      "live": "lib/libcarplayhud.so",
+      "payload": "payload/lib/libcarplayhud.so",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "new",
+      "apply": "whole-file"
+    },
+    {
+      "live": "/etc/devmgr_config_master.xml",
+      "payload": "payload/devmgr_config_master.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "the iPhone sends turn-by-turn data only to an accessory that declares a route guidance display"
+    },
+    {
+      "live": "/jci/sm/sm.conf",
+      "payload": "payload/sm.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "system manager loads the navigation bridge into the CarPlay service and supervises the carplay-hud daemon"
+    },
+    {
+      "live": "/jci/sm/sm_WCP.conf",
+      "payload": "payload/sm_WCP.json",
+      "mode": "0755",
+      "owner": "1000:1000",
+      "type": "modify",
+      "apply": "xml-node",
+      "reason": "system manager loads the navigation bridge into the CarPlay service and supervises the carplay-hud daemon"
+    }
+  ]
+}

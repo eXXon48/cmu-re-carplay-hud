@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["shim", "daemon"]
+# the shim is a no_std library for the unit only; host builds and tests cover the daemon
+default-members = ["daemon"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true
+codegen-units = 1
