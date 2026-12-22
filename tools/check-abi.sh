@@ -25,6 +25,11 @@ readelf -VW "$lib" | grep -Eo 'GLIBC_[0-9.]+' | sort -u | while read -r v; do
   minor=${v#GLIBC_2.}; minor=${minor%%.*}
   [ "${v#GLIBC_2.}" != "$v" ] && [ "$minor" -le 11 ] || fail "$lib: needs $v (unit has glibc 2.11)"
 done
+# see shim/reloc.ld
+readelf -SW "$lib" | sed 's/^ *\[ *[0-9]*\] *//' | awk '$1 == ".rel.dyn" { a = $3; n = $5 } $1 == ".rel.plt" { b = $3 } END { print a, n, b }' | {
+  read -r a n b
+  [ -n "$b" ] && [ $((0x$a + 0x$n)) -eq $((0x$b)) ] || fail "$lib: .rel.plt does not follow .rel.dyn"
+}
 exports=$(readelf --dyn-syms -W "$lib" | awk '$5 == "GLOBAL" && $7 != "UND" { print $8 }' | sort | tr '
 ' ' ')
 want='eDevMgrCloseDevice eDevMgrOpenDevice eDevMgrRegisterMirroringCallback '
