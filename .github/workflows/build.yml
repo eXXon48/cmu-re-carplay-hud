@@ -3,7 +3,7 @@ name: build
 on:
   push:
     branches: [ main, develop ]
-    # v* = prod release (on main); dev/v* = dev prerelease (on develop)
+    # v* = prod release (on main); dev/v<version>_dev = dev prerelease (on develop)
     tags: [ 'v*', 'dev/v*' ]
   pull_request:
     branches: [ main, develop ]
@@ -75,7 +75,8 @@ jobs:
       - name: Tag sits on its branch
         run: |
           case "$GITHUB_REF_NAME" in
-            dev/v*) branch=develop; ver=${GITHUB_REF_NAME#dev/v} ;;
+            dev/v*_dev) branch=develop; ver=${GITHUB_REF_NAME#dev/v}; ver=${ver%_dev} ;;
+            dev/*) echo "::error::dev tag $GITHUB_REF_NAME must end with _dev"; exit 1 ;;
             *)      branch=main;    ver=${GITHUB_REF_NAME#v} ;;
           esac
           if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$branch"; then
