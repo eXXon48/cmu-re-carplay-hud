@@ -3,8 +3,8 @@
 //! Receives the route guidance updates the bridge in the stock CarPlay service forwards, and
 //! sends the maneuver, distance and street to the vehicle bus service as one-way D-Bus calls.
 //! Follows the stock CarPlay service's turn-by-turn owner and session signals on the HMI bus.
-//! Clears the HUD at start, when the route ends, when another source gives directions and when
-//! the phone or the session goes away.
+//! Clears the HUD at start, when the route ends, when another source gives directions, when the
+//! phone or the session goes away and when the car drives on without news from the phone.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use carplay_hud::{
     decode, display_msg, next_signal, street_msg, Guidance, Maneuver, Msg, Route, Signal, State,
-    Update, CARPLAY_MATCH,
+    Update, CARPLAY_MATCH, SPEED_MATCH,
 };
 
 const BRIDGE: &[u8] = b"cmu-re-carplay-hud";
@@ -120,6 +120,8 @@ impl Bus {
 /// The service bus and what was last sent over it.
 struct Link {
     bus: Bus,
+    /// Bytes read from the bus and not parsed yet.
+    inbox: Vec<u8>,
     sync: u8,
     sent: Option<Guidance>,
     sent_at: Option<Instant>,
@@ -131,6 +133,11 @@ impl Link {
     fn update(&mut self, want: &Guidance) {
         if self.bus.connect() == Some(true) {
             self.sent = None;
+            self.inbox.clear();
+            let add = self
+                .bus
+                .call("org.freedesktop.DBus", "AddMatch", "s", Some(SPEED_MATCH));
+            self.bus.write(&add);
         }
         if self.bus.s.is_none() || self.sent.as_ref() == Some(want) {
             return;
@@ -152,9 +159,20 @@ impl Link {
         }
     }
 
+    /// The newest vehicle speed that came in since the last call.
+    fn speed(&mut self) -> Option<u32> {
+        self.bus.read(&mut self.inbox);
+        let mut speed = None;
+        while let Some((n, sig)) = next_signal(&self.inbox) {
+            if let Some(Signal::Speed(v)) = sig {
+                speed = Some(v);
+            }
+            self.inbox.drain(..n);
+        }
+        speed
+    }
+
     fn send(&mut self, g: &Guidance, street: bool) {
-        // replies are not expected; drain anything the bus sends so it never backs up
-        self.bus.read(&mut Vec::new());
         let m = display_msg(self.bus.next(), g, self.sync);
         let mut ok = self.bus.write(&m);
         if ok && g.icon != 0 && street {
@@ -232,6 +250,7 @@ fn demo(link: &mut Link) {
 fn main() -> std::io::Result<()> {
     let mut link = Link {
         bus: Bus::new(SERVICE_BUS),
+        inbox: Vec::new(),
         sync: 0,
         sent: None,
         sent_at: None,
@@ -245,11 +264,17 @@ fn main() -> std::io::Result<()> {
     let mut state = State::default();
     let (mut hmi, mut stream) = (Bus::new(HMI_BUS), Vec::new());
     let mut buf = [0u8; 2048];
+    let mut last = Instant::now();
     loop {
-        if let Ok(n) = sock.recv(&mut buf) {
-            if let Some(u) = decode(&buf[..n]) {
-                state.apply(u);
-            }
+        let got = sock.recv(&mut buf);
+        let now = Instant::now();
+        if let Some(v) = link.speed() {
+            state.age.speed(v);
+        }
+        state.age.tick(now - last);
+        last = now;
+        if let Some(u) = got.ok().and_then(|n| decode(&buf[..n])) {
+            state.apply(u);
         }
         if hmi.connect() == Some(true) {
             stream.clear();
@@ -261,7 +286,7 @@ fn main() -> std::io::Result<()> {
             match sig {
                 Some(Signal::Owner(o)) => state.owner(o),
                 Some(Signal::SessionEnd) => state.apply(Update::Closed),
-                None => {}
+                Some(Signal::Speed(_)) | None => {}
             }
             stream.drain(..n);
         }
