@@ -26,7 +26,8 @@ package changes three things:
    `SetHUD_Display_Msg2`) as one-way D-Bus calls on the service bus. It sends only on change and
    repeats the shown maneuver every 0.5 s. The HUD is cleared at start, when the route ends, when
    the stock turn-by-turn owner (`TurnByTurnEntitySignal` on the HMI bus) is not CarPlay, when the
-   CarPlay session ends and when the phone is closed.
+   CarPlay session ends, when the phone is closed and when the car drives on without news from the
+   phone (see below).
 
 CarPlay's route guidance carries no lane guidance and no speed limit, so neither is shown.
 
@@ -35,6 +36,16 @@ their original bytes.
 
 Protocol references: research-vault `6-vehicle/CarPlay Route Guidance` and
 `6-vehicle/Head-Up Display (HUD)`.
+
+## Old guidance
+
+The phone sends nothing while the car stands still, so silence alone does not make guidance old. The
+daemon listens to the vehicle speed (`CarSpeedResp` on the service bus) and adds up the distance
+driven since the phone's last route guidance update. The HUD is cleared when that distance is more than 100 m plus
+half the distance to the maneuver (at most 2 km). The next update shows the maneuver again.
+
+Time is the backstop: 5 minutes without news while the speed is known, 60 s while it is not. The
+allowance is chosen from the steps in which phones show distances, not measured on a drive.
 
 ## Layout
 

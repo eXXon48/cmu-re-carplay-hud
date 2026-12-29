@@ -7,6 +7,7 @@
 //! `6-vehicle/CarPlay Route Guidance`; HUD codes: `6-vehicle/Head-Up Display (HUD)`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Speed limit value for "no limit shown". CarPlay sends none.
 pub const NO_LIMIT: u16 = 0xFFFF;
@@ -196,6 +197,63 @@ pub struct Guidance {
     pub street: String,
 }
 
+/// A speed older than this no longer counts.
+const SPEED_VALID: Duration = Duration::from_secs(2);
+/// Longest silence of the phone while the speed is known. Covers a phone that left without
+/// saying so while the car stands.
+const QUIET_STANDING: Duration = Duration::from_secs(300);
+/// Longest silence of the phone while the speed is not known.
+const QUIET_NO_SPEED: Duration = Duration::from_secs(60);
+
+/// How old the phone's last guidance is. A phone is rightly silent while the car stands still, so
+/// the distance driven since its last message counts first, and time only as a backstop.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Age {
+    /// Metres driven since the phone's last guidance.
+    driven: f64,
+    quiet: Duration,
+    /// Metres per second.
+    speed: Option<f64>,
+    speed_age: Duration,
+}
+
+impl Age {
+    /// The phone sent guidance.
+    pub fn reset(&mut self) {
+        self.driven = 0.0;
+        self.quiet = Duration::ZERO;
+    }
+
+    /// Vehicle speed as `CarSpeedResp` carries it: 10000 + km/h * 100. An implausible value
+    /// (over 400 km/h) counts as unknown.
+    pub fn speed(&mut self, raw: u32) {
+        self.speed = (raw <= 50_000).then(|| raw.saturating_sub(10_000) as f64 / 360.0);
+        self.speed_age = Duration::ZERO;
+    }
+
+    /// `dt` has passed.
+    pub fn tick(&mut self, dt: Duration) {
+        self.quiet += dt;
+        self.speed_age += dt;
+        if self.speed_age > SPEED_VALID {
+            self.speed = None;
+        }
+        self.driven += self.speed.unwrap_or(0.0) * dt.as_secs_f64();
+    }
+
+    /// Whether guidance to a maneuver `metres` away is too old to show. The phone sends far
+    /// distances in coarse steps (up to a mile), so the allowance grows with the distance.
+    // ponytail: 100 m + half the distance, at most 2 km, is chosen from the display steps, not
+    // measured. If the HUD blinks during a normal drive, log the gaps between the phone's messages.
+    pub fn stale(&self, metres: u32) -> bool {
+        let limit = match self.speed {
+            Some(_) => QUIET_STANDING,
+            None => QUIET_NO_SPEED,
+        };
+        self.quiet >= limit || self.driven > (100.0 + metres as f64 / 2.0).min(2000.0)
+    }
+}
+
 /// Turn-by-turn owner values of the stock CarPlay service.
 pub const OWNER_CARPLAY: u32 = 1;
 
@@ -208,6 +266,8 @@ pub struct State {
     current: Option<Maneuver>,
     /// Last turn-by-turn owner seen; `None` until the first signal.
     owner: Option<u32>,
+    /// Age of the last route guidance update.
+    pub age: Age,
 }
 
 impl State {
@@ -215,6 +275,7 @@ impl State {
         match u {
             Update::Route(r) => {
                 self.route = r;
+                self.age.reset();
                 self.pick();
             }
             Update::Maneuver(m) => {
@@ -228,6 +289,7 @@ impl State {
             Update::Closed => {
                 *self = State {
                     owner: self.owner,
+                    age: self.age,
                     ..State::default()
                 }
             }
@@ -254,12 +316,13 @@ impl State {
         }
     }
 
-    /// What to send: the guidance while CarPlay has a route, else an empty HUD.
+    /// What to send: the guidance while CarPlay has a route and it is not too old, else an empty
+    /// HUD.
     pub fn want(&self) -> Guidance {
         let routing = matches!(self.route.state, 1 | 5 | 6);
         let ours = self.owner.is_none_or(|o| o == OWNER_CARPLAY);
         match &self.current {
-            Some(m) if routing && ours => {
+            Some(m) if routing && ours && !self.age.stale(self.route.metres) => {
                 let (dist, imperial) = dist(self.route.metres, &self.route.shown, self.route.unit);
                 Guidance {
                     icon: icon(m),
@@ -412,13 +475,18 @@ pub fn street_msg(serial: u32, street: &str, sync: u8) -> Vec<u8> {
 /// Match rule for the stock CarPlay service's signals on the HMI bus.
 pub const CARPLAY_MATCH: &str = "type='signal',interface='com.jci.carplay'";
 
-/// A signal of interest from the HMI bus.
+/// Match rule for the vehicle speed signal on the service bus, about ten a second.
+pub const SPEED_MATCH: &str = "type='signal',interface='com.jci.vbs.bcm',member='CarSpeedResp'";
+
+/// A signal of interest from the HMI bus or the service bus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     /// `TurnByTurnEntitySignal`: who gives directions.
     Owner(u32),
     /// `SessionDeactiveSignal`: the CarPlay session ended.
     SessionEnd,
+    /// `CarSpeedResp`: the vehicle speed, see `Age::speed`.
+    Speed(u32),
 }
 
 /// One message from the front of a D-Bus byte stream: its length, and the signal it carries
@@ -479,6 +547,7 @@ pub fn next_signal(b: &[u8]) -> Option<(usize, Option<Signal>)> {
         _ if !signal => None,
         "TurnByTurnEntitySignal" => u32_at(body).map(Signal::Owner),
         "SessionDeactiveSignal" => Some(Signal::SessionEnd),
+        "CarSpeedResp" => u32_at(body).map(Signal::Speed),
         _ => None,
     };
     Some((total, sig))
@@ -660,6 +729,81 @@ mod tests {
         assert_eq!(s.want(), Guidance::default());
     }
 
+    fn distance(metres: u32) -> Update {
+        Update::Route(Route {
+            state: 1,
+            metres,
+            shown: metres.to_string(),
+            unit: 2,
+            upcoming: vec![0],
+        })
+    }
+
+    fn guided(metres: u32) -> State {
+        let mut s = State::default();
+        s.apply(Update::Maneuver(m(2)));
+        s.apply(distance(metres));
+        s
+    }
+
+    /// Lets `secs` pass in steps of 0.1 s, with a speed in km/h ten times a second, or none.
+    fn drive(s: &mut State, secs: f64, kmh: Option<u32>) {
+        for _ in 0..(secs * 10.0).round() as u32 {
+            if let Some(v) = kmh {
+                s.age.speed(10_000 + v * 100);
+            }
+            s.age.tick(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn guidance_is_cleared_after_driving_on_without_news() {
+        let mut s = guided(300);
+        drive(&mut s, 17.5, Some(50)); // 243 m of the allowed 250
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 1.0, Some(50));
+        assert_eq!(s.want(), Guidance::default());
+        s.apply(distance(40)); // the phone is back: the same maneuver again
+        assert_eq!((s.want().icon, s.want().dist.value), (3, 400));
+    }
+
+    #[test]
+    fn the_allowance_grows_with_the_distance_up_to_a_limit() {
+        for (metres, allowed) in [(0, 100), (200, 200), (1600, 900), (45_000, 2000)] {
+            let mut s = guided(metres);
+            drive(&mut s, (allowed - 5) as f64 / 10.0, Some(36)); // 10 m/s
+            assert_eq!(s.want().icon, 3, "{metres} m away, {allowed} m allowed");
+            drive(&mut s, 1.0, Some(36));
+            assert_eq!(s.want().icon, 0, "{metres} m away, {allowed} m allowed");
+        }
+    }
+
+    #[test]
+    fn guidance_stays_while_the_car_stands() {
+        let mut s = guided(300);
+        drive(&mut s, 290.0, Some(0)); // a long red light
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 11.0, Some(0)); // a phone that left without saying so
+        assert_eq!(s.want(), Guidance::default());
+    }
+
+    #[test]
+    fn without_a_speed_time_decides() {
+        let mut s = guided(300);
+        drive(&mut s, 59.0, None);
+        assert_eq!(s.want().icon, 3);
+        drive(&mut s, 1.1, None);
+        assert_eq!(s.want(), Guidance::default());
+
+        let mut s = guided(300);
+        drive(&mut s, 1.0, Some(130));
+        drive(&mut s, 30.0, None); // the last speed counts for 2 s, not for 30
+        assert_eq!(s.want().icon, 3);
+        s.age.speed(65_535); // implausible: not a speed
+        drive(&mut s, 5.0, None);
+        assert_eq!(s.want().icon, 3);
+    }
+
     #[test]
     fn messages_match_the_bus_format() {
         let g = Guidance {
@@ -715,6 +859,11 @@ mod tests {
         );
         let other = signal("SessionActiveSignal", Some(1));
         assert_eq!(next_signal(&other), Some((other.len(), None)));
+        let speed = signal("CarSpeedResp", Some(15_000));
+        assert_eq!(
+            next_signal(&speed),
+            Some((speed.len(), Some(Signal::Speed(15_000))))
+        );
         let mut call = signal("TurnByTurnEntitySignal", Some(1));
         call[1] = 1; // a method call with the same member is not the signal
         assert_eq!(next_signal(&call).unwrap().1, None);
