@@ -18,7 +18,8 @@ package changes three things:
    it fills the empty route guidance and maneuver slots of the callback table, asks the phone for
    route guidance (every 5 s until the first update) once a device is opened, and reports when the
    device is closed. Each update is forwarded, without blocking, as a datagram to the daemon.
-   Nothing else in that process changes.
+   Nothing else in that process changes. `cmu-re-carplay-fix` preloads a library into the same
+   service. Only one `LD_PRELOAD` value takes effect, so each library loads the other one.
 3. The daemon `bin/carplay-hud` (a system manager process service) keeps the route's maneuver
    list, picks the next maneuver with something to show, maps its type, roundabout exit angle and
    driving side to the HUD's maneuver codes, takes the distance in the unit the phone shows it,
