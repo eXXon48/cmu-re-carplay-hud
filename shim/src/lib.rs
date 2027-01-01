@@ -13,6 +13,10 @@
 //! The callbacks copy each update and send it as one datagram to the `carplay-hud` daemon,
 //! without blocking. Nothing else in the process changes.
 //!
+//! Package `cmu-re-carplay-fix` preloads a library into the same service, and only one
+//! `LD_PRELOAD` value takes effect: each of the two libraries loads the other one when it is
+//! installed.
+//!
 //! The library runs inside a stock process whose failure resets the head unit, so it must never
 //! panic, block the caller or allocate: every buffer is fixed, every pointer is checked, every
 //! error is ignored. It links no Rust runtime and takes everything it calls from the process's
@@ -48,6 +52,7 @@ const SOCK_CLOEXEC: c_int = 0o2000000;
 const MSG_DONTWAIT: c_int = 0x40;
 const MSG_NOSIGNAL: c_int = 0x4000;
 const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
 
 #[link(name = "pthread")]
 extern "C" {
@@ -62,6 +67,7 @@ extern "C" {
 extern "C" {
     fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlerror() -> *mut c_char;
     fn sleep(seconds: c_uint) -> c_uint;
     fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     fn sendto(
@@ -72,6 +78,23 @@ extern "C" {
         addr: *const u8,
         addrlen: u32,
     ) -> isize;
+}
+
+const FIX_LIB: &core::ffi::CStr =
+    c"/data_persist/cmu-re/pkg/cmu-re-carplay-fix/lib/libcarplay-start-fix.so";
+
+/// Runs when the library is loaded. Global: the calls of the CarPlay library, loaded later, are
+/// looked up there first.
+#[used]
+#[link_section = ".init_array"]
+static LOAD_FIX: extern "C" fn() = load_fix;
+
+extern "C" fn load_fix() {
+    unsafe {
+        if dlopen(FIX_LIB.as_ptr(), RTLD_NOW | RTLD_GLOBAL).is_null() {
+            dlerror(); // not installed: leave no error for the program
+        }
+    }
 }
 
 type DeviceCall = unsafe extern "C" fn(usize, usize) -> c_int;
